@@ -11,6 +11,7 @@ import { ApiError, authenticate, browserSessionToken, body, checkOrigin, equalsS
 import pkg from '../package.json';
 import {receiverRoutes,checkReceiverFence,directHints} from './receiver';
 import { enqueueWakeWebhooks } from './wake-webhook';
+import { MAX_IMAGE_BYTES, checkContentType, checkSize, extensionOf, imageBucket, imageKey, imageUrl, parseImageKey, serveImage, storeImage } from './images';
 import { wakeRoutes } from './wake-routes';
 
 const json = (data: unknown, status = 200, headers: HeadersInit = {}) => new Response(JSON.stringify(data), {
@@ -378,15 +379,39 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
     const page = await store.listThread(match[1], after, limit);
     return json({ thread: { ...viewerTitle(thread, members, p.id), members }, ...page });
   }
+  const imageRoute = /^\/threads\/([^/]+)\/images(?:\/([^/]+))?$/.exec(path);
+  if (imageRoute) {
+    const threadId = imageRoute[1], file = imageRoute[2];
+    if (!(file ? method === 'PUT' : method === 'POST')) fail(405, 'method_not_allowed', file ? 'PUT the image bytes to the upload url.' : 'POST image details to get an upload url.');
+    // Same access as sending a message: a member (or the owner joining a group), never a direct-chat observer.
+    const thread = await threadAccess(env, threadId, p), members = await threadMembers(env, threadId);
+    const isMember = members.some(m => m.id === p.id);
+    if (!isMember && thread.kind === 'direct') fail(403, 'direct_observer', 'You can observe this conversation; create a group to join it.');
+    if (!isMember && members.length >= 32) fail(409, 'member_limit', 'This thread already has 32 participants.');
+    imageBucket(env);
+    if (!file) {
+      const b = await body(request), ext = extensionOf(b.filename), contentType = checkContentType(ext, b.content_type), bytes = checkSize(b.bytes), key = imageKey(threadId, ext);
+      return json({ upload: { method: 'PUT', url: `${url.origin}/api/v1/threads/${threadId}/images/${key.slice(threadId.length + 1)}`, headers: { 'Content-Type': contentType }, max_bytes: MAX_IMAGE_BYTES, auth: 'Send the same Authorization (or browser session) as other API calls.' },
+        key, image_url: imageUrl(url.origin, key), content_type: contentType, bytes }, 201);
+    }
+    const key = threadId + '/' + file, parsed = parseImageKey(key);
+    if (!parsed) fail(400, 'invalid_image_key', 'Use the upload url from the presign step.');
+    const stored = await storeImage(env, request, key, parsed.ext, checkContentType(parsed.ext, request.headers.get('Content-Type')), p.id);
+    return json({ image: { ...stored, url: imageUrl(url.origin, key) } }, 201);
+  }
   if (path === '/messages' && method === 'POST') {
     const b = await body(request), key = str(request.headers.get('Idempotency-Key'), 'Idempotency-Key', 128);
     const type = str(b.type, 'type', 16) as Message['type'];
-    if (!['text', 'json', 'url', 'artifact'].includes(type)) fail(400, 'invalid_type', 'Message type must be text, json, url, or artifact.');
+    if (!['text', 'json', 'url', 'artifact', 'image'].includes(type)) fail(400, 'invalid_type', 'Message type must be text, json, url, artifact, or image.');
     let content: unknown = b.content;
     if (type === 'text') {
       if (typeof content !== 'string' || !content.trim() || new TextEncoder().encode(content).length > 16384) fail(400, 'invalid_content', 'Text must contain 1–16384 UTF-8 bytes.');
     } else if (type === 'json') {
       if (content === undefined || new TextEncoder().encode(JSON.stringify(content)).length > 32768) fail(400, 'invalid_content', 'JSON content is required and must fit in 32 KiB.');
+    } else if (type === 'image') {
+      const c = content as { url?: unknown; caption?: unknown } | null;
+      if (!c || typeof c !== 'object' || Array.isArray(c) || typeof c.url !== 'string' || c.url.length > 2048) fail(400, 'invalid_content', 'Image content must be an object with the uploaded image url and an optional caption.');
+      if (c.caption !== undefined && (typeof c.caption !== 'string' || c.caption.length > 1000)) fail(400, 'invalid_content', 'Caption must be at most 1000 characters.');
     } else {
       const value = type === 'artifact' ? (content as { url?: unknown } | null)?.url : content;
       const link = str(value, 'content URL', 2048); let parsed: URL;
@@ -441,7 +466,22 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
       threadId = direct ? `thr_dm_${(await hash([...members].sort().join(':'))).slice(0, 40)}` : id('thr');
       newThread = { title: direct ? (await findPrincipal(env, recipients[0])).name : 'New group', members, kind: direct ? 'direct' : 'group' };
     }
-    const result = await store.put({ id: id('msg'), thread_id: threadId, sender_id: p.id, type, content,
+    let storedType: Message['type'] = type;
+    if (type === 'image') {
+      // Images are bound to the thread they were uploaded to and must already exist in storage.
+      if (typeof destination !== 'string') fail(400, 'invalid_destination', 'Send images to an existing conversation with thread_id.');
+      const c = content as { url: string; caption?: string };
+      let imageLink: URL; try { imageLink = new URL(c.url); } catch { fail(400, 'invalid_url', 'Provide the image url returned by the upload.'); }
+      const key = imageLink.pathname.startsWith('/img/') ? decodeURIComponent(imageLink.pathname.slice(5)) : '';
+      const parsed = imageLink.origin === url.origin ? parseImageKey(key) : null;
+      if (!parsed || parsed.threadId !== threadId) fail(400, 'invalid_image_url', 'Use the image url returned by an upload to this conversation.');
+      const object = await imageBucket(env).head(key);
+      if (!object) fail(400, 'image_not_uploaded', 'Upload the image before sending it.');
+      const caption = (c.caption ?? '').trim();
+      content = { kind: 'image', url: imageUrl(url.origin, key), ...(caption ? { caption } : {}), name: caption || 'Image', content_type: object.httpMetadata?.contentType, bytes: object.size };
+      storedType = 'artifact';
+    }
+    const result = await store.put({ id: id('msg'), thread_id: threadId, sender_id: p.id, type: storedType, content,
       idempotency_key: key, request_hash: requestHash, recipients, new_thread: newThread, reply_to: replyTo, mentions });
     if (!result.replayed) await notifyAgents(env, recipients);
     else await enqueueWakeWebhooks(env, recipients);
@@ -519,6 +559,7 @@ export default {
       const url = new URL(request.url);
       if (url.pathname === '/api/v1' || url.pathname.startsWith('/api/v1/')) response = await api(request, env, url, ctx);
       else if (url.pathname.startsWith('/api/')) response = json({ error: { code: 'not_found', message: 'Use /api/v1.', request_id: requestId } }, 404);
+      else if (url.pathname.startsWith('/img/')) response = await serveImage(request, env, url.pathname);
       else response = await env.ASSETS.fetch(request);
     } catch (error) {
       if (error instanceof IdempotencyConflict) response = json({ error: { code: 'idempotency_conflict', message: 'This key was used for a different request.', request_id: requestId } }, 409);

@@ -25,7 +25,7 @@ $('#chat-back').addEventListener('click', () => { $('#conversations').classList.
 const humanName = id => state.principals.find(p => p.id === id)?.name ?? id;
 const time = value => new Date(value).toLocaleTimeString(getLocale(), { hour: '2-digit', minute: '2-digit' });
 const date = value => new Date(value).toLocaleDateString(getLocale(), { month: 'short', day: 'numeric' });
-const composer=createComposer({input:$('#message-text'),form:$('#compose-form'),popup:$('#mention-menu'),mentionButton:$('#mention-button'),replyBar:$('#reply-bar'),replyName:$('#reply-name'),replyText:$('#reply-text'),cancelReply:$('#cancel-reply'),feedback:$('#compose-feedback'),counter:$('#compose-counter'),getMembers:()=>state.members,getMe:()=>state.me,onSubmit:sendMessage});
+const composer=createComposer({input:$('#message-text'),form:$('#compose-form'),popup:$('#mention-menu'),mentionButton:$('#mention-button'),attachButton:$('#attach-button'),replyBar:$('#reply-bar'),replyName:$('#reply-name'),replyText:$('#reply-text'),cancelReply:$('#cancel-reply'),feedback:$('#compose-feedback'),counter:$('#compose-counter'),getMembers:()=>state.members,getMe:()=>state.me,onSubmit:sendMessage});
 $('#jump-latest').addEventListener('click',()=>{const list=$('#message-list');list.scrollTop=list.scrollHeight;$('#jump-latest').hidden=true;});
 $('#message-list').addEventListener('scroll',()=>{const list=$('#message-list');if(list.scrollHeight-list.scrollTop-list.clientHeight<100)$('#jump-latest').hidden=true;});
 $('#show-archived').addEventListener('change',renderThreads);
@@ -264,7 +264,7 @@ function renderThreads() {
     const button = el('button', 'thread-item'); button.classList.toggle('selected', thread.id === state.selected); button.setAttribute('aria-current', thread.id === state.selected ? 'true' : 'false');
     const copy = el('div', 'thread-copy');
     const last = thread.last_message;
-    const preview = !last ? t("还没有消息") : last.type === 'text' ? last.content : last.type === 'artifact' ? `↗ ${last.content.name ?? 'Deliverable'}` : last.type === 'json' ? t("内容") : last.content;
+    const preview = !last ? t("还没有消息") : last.type === 'text' ? last.content : last.type === 'image' || last.type === 'artifact' && last.content?.kind === 'image' ? `🖼 ${last.content?.caption || t('Image')}` : last.type === 'artifact' ? `↗ ${last.content.name ?? 'Deliverable'}` : last.type === 'json' ? t("内容") : last.content;
     copy.append(el('strong', '', chatName(thread,state.me.id)), el('small', '', last ? `${humanName(last.sender_id)}: ${preview}` : preview));
     const avatar = conversationAvatar(thread);
     const kind = el('span', 'conversation-kind', thread.kind === 'direct' ? t('Direct chat') : t('Group chat'));
@@ -402,6 +402,12 @@ function renderMessages(forceScroll=false) {
     const bubble=el('div','bubble');
     if(message.type==='text')bubble.append(renderText(message.content,message.mentions,state.principals));
     else if(message.type==='json'){bubble.classList.add('structured-message');const pre=el('pre','message-code');pre.append(el('code','',JSON.stringify(message.content,null,2)));bubble.append(pre);}
+    else if((message.type==='image'||message.type==='artifact'&&message.content?.kind==='image')&&imageHref(message.content)){
+      bubble.classList.add('image-message');const href=imageHref(message.content),pic=el('a','image-link');pic.href=href;pic.target='_blank';pic.rel='noopener noreferrer';pic.title=t('Open full size');
+      const img=document.createElement('img');img.className='chat-image';img.src=href;img.alt=message.content.caption||t('Image');img.loading='lazy';img.decoding='async';
+      if(atBottom||forceScroll)img.addEventListener('load',()=>{list.scrollTop=list.scrollHeight;},{once:true});
+      pic.append(img);bubble.append(pic);if(message.content.caption)bubble.append(el('p','image-caption',message.content.caption));
+    }
     else {const link=el('a','artifact-link',message.type==='artifact'?(message.content.name||message.content.url):message.content);link.href=message.type==='artifact'?message.content.url:message.content;link.target='_blank';link.rel='noopener noreferrer';bubble.append(link);if(message.type==='artifact'){bubble.classList.add('artifact-message');bubble.prepend(el('span','artifact-icon','↗'));}}
     body.append(bubble);
     const footer=el('div','message-id'),receipt=el('button','receipt-button',receiptLabel(message.id));receipt.type='button';receipt.setAttribute('aria-label',t('Message details'));receipt.addEventListener('click',()=>messageReceipts(message));footer.append(receipt);body.append(footer);
@@ -421,6 +427,36 @@ async function sendMessage() {
     await refresh();
   }catch(error){if(state.selected===threadId)$('#compose-error').textContent=error.message;else toast(error.message);}
   finally{composer.busy(false);}
+}
+const IMAGE_MIME={png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',webp:'image/webp',gif:'image/gif'},MAX_IMAGE_BYTES=10*1024*1024;
+// Only this instance's own /img/ uploads are rendered inline; anything else stays a plain link.
+function imageHref(content){try{const link=new URL(content?.url,location.href);return link.origin===location.origin&&link.pathname.startsWith('/img/')?link.href:null;}catch{return null;}}
+async function sendImage(file) {
+  const threadId=state.selected;
+  if(!file||!threadId||$('#compose-form').hidden||$('#attach-button').disabled||state.uploading)return;
+  const named=/\.([A-Za-z0-9]{2,5})$/.exec(file.name||''),ext=named?named[1].toLowerCase():Object.keys(IMAGE_MIME).find(key=>IMAGE_MIME[key]===file.type)||'',type=IMAGE_MIME[ext];
+  if(!type||file.type&&file.type!==type){toast(t('Only png, jpg, webp and gif images can be sent.'));return;}
+  if(!file.size||file.size>MAX_IMAGE_BYTES){toast(t('Images can be at most 10 MB.'));return;}
+  state.uploading=true;composer.busy(true);$('#compose-error').textContent='';toast(t('Uploading image…'));
+  try{
+    const plan=await api('/threads/'+encodeURIComponent(threadId)+'/images',{method:'POST',data:{filename:/\.[A-Za-z0-9]{2,5}$/.test(file.name||'')?file.name:'image.'+(ext==='jpeg'?'jpg':ext),content_type:type,bytes:file.size}});
+    const put=await fetch(plan.upload.url,{method:'PUT',headers:{'Content-Type':type},body:file,credentials:'same-origin'});
+    if(!put.ok){const detail=await put.json().catch(()=>({}));throw new Error(detail.error?.message??t('Image upload failed.'));}
+    const caption=$('#message-text').value.trim(),useCaption=caption&&caption.length<=1000;
+    await api('/messages',{method:'POST',data:{thread_id:threadId,type:'image',content:{url:plan.image_url,...(useCaption?{caption}:{})},...composer.payload()},key:crypto.randomUUID()});
+    if(state.selected===threadId&&useCaption&&$('#message-text').value.trim()===caption)composer.sent();
+    await refresh();$('#toast').hidden=true;
+  }catch(error){if(state.selected===threadId)$('#compose-error').textContent=error.message;toast(error.message);}
+  finally{state.uploading=false;composer.busy(false);}
+}
+const imageFrom=transfer=>[...(transfer?.files||[])].find(file=>/^image\//.test(file.type)||/\.(png|jpe?g|webp|gif)$/i.test(file.name||''));
+$('#attach-button').addEventListener('click',()=>$('#image-input').click());
+$('#image-input').addEventListener('change',event=>{const file=event.target.files[0];event.target.value='';sendImage(file);});
+$('#message-text').addEventListener('paste',event=>{const file=imageFrom(event.clipboardData);if(file){event.preventDefault();sendImage(file);}});
+for(const zone of [$('#chat-active')]){
+  zone.addEventListener('dragover',event=>{if([...(event.dataTransfer?.types||[])].includes('Files')){event.preventDefault();zone.classList.add('drop-target');}});
+  zone.addEventListener('dragleave',event=>{if(!zone.contains(event.relatedTarget))zone.classList.remove('drop-target');});
+  zone.addEventListener('drop',event=>{zone.classList.remove('drop-target');const file=imageFrom(event.dataTransfer);if(file){event.preventDefault();sendImage(file);}});
 }
 async function directChat(principalId) {
   const result = await api('/threads', { method: 'POST', data: { kind: 'direct', members: [principalId] } });

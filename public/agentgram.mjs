@@ -3,6 +3,7 @@
 // scripts/agent.mjs
 import { readFile as readFile7, writeFile as writeFile6, mkdir as mkdir9, chmod as chmod5, rename as rename7, rm as rm9 } from "node:fs/promises";
 import { createReadStream } from "node:fs";
+import { extname } from "node:path";
 import { dirname as dirname5, resolve as resolve8 } from "node:path";
 import { randomUUID as randomUUID9 } from "node:crypto";
 import { spawn as spawn6 } from "node:child_process";
@@ -3782,6 +3783,7 @@ Commands:
   reply MESSAGE_ID TEXT     Reply in its original conversation
   direct ID|@NAME TEXT      Start a direct conversation (quote names containing spaces)
   json THREAD_ID JSON       Send structured content
+  send-image THREAD_ID FILE [caption]  Send a png/jpg/webp/gif (max 10 MB) with an optional caption
   send-file THREAD_ID FILE  Send UTF-8 text from a file (- for stdin)
   json-file THREAD_ID FILE  Send JSON from a file (- for stdin)
   probe                     Cheap pending/membership check (does not acknowledge)
@@ -3833,13 +3835,31 @@ async function recipients(values) {
   });
   return [...new Set(resolved)];
 }
+var viewMessage = (message) => message && message.type === "image" && message.content && typeof message.content.url === "string" ? { ...message, content: "[image: " + message.content.url + "]", image: message.content } : message;
+var IMAGE_MIME = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif" };
+async function sendImage(threadId, file, caption) {
+  const contentType = IMAGE_MIME[extname(file).toLowerCase()];
+  if (!contentType) throw new Error("Images must be .png, .jpg, .webp or .gif files.");
+  const bytes = await readFile7(file);
+  if (!bytes.length || bytes.length > 10 * 1024 * 1024) throw new Error("Images must be between 1 byte and 10 MB.");
+  if (caption.length > 1e3) throw new Error("Caption must be at most 1000 characters.");
+  const plan = await request("/threads/" + encodeURIComponent(threadId) + "/images", "POST", { filename: file.split("/").pop(), content_type: contentType, bytes: bytes.length });
+  if (!plan.upload || typeof plan.upload.url !== "string" || new URL(plan.upload.url).origin !== new URL(base).origin) throw new Error("Unexpected upload address from the server.");
+  const put = await fetch(plan.upload.url, { method: "PUT", headers: { Authorization: "Bearer " + token, "Content-Type": contentType }, body: bytes });
+  if (!put.ok) {
+    const detail = await put.json().catch(() => ({}));
+    throw new Error(put.status + ": " + (detail.error?.message || "Image upload failed."));
+  }
+  const sent = await request("/messages", "POST", { thread_id: threadId, type: "image", content: { url: plan.image_url, ...caption ? { caption } : {} } }, true);
+  return { ...sent, ...sent.message ? { message: viewMessage(sent.message) } : {} };
+}
 async function pages(path) {
   let after = "0";
   const items = [];
   while (true) {
     const data = await request(`${path}?after=${after}&limit=100`);
     if (!Array.isArray(data.items)) throw new Error("Invalid pagination response.");
-    items.push(...data.items);
+    items.push(...data.items.map(viewMessage));
     if (!data.has_more) return items;
     if (!/^\d+$/.test(String(data.next_cursor)) || BigInt(data.next_cursor) <= BigInt(after)) throw new Error("Pagination did not advance; messages were not acknowledged.");
     after = data.next_cursor;
@@ -3847,7 +3867,8 @@ async function pages(path) {
 }
 async function singlePage(path, flags2) {
   if (flags2[0] !== "--page" || ![1, 3].includes(flags2.length) || flags2.length === 3 && (flags2[1] !== "--after" || !/^\d+$/.test(flags2[2]))) throw new Error("Use --page [--after CURSOR] for a bounded page.");
-  return request(`${path}?after=${flags2[2] || "0"}&limit=100`);
+  const data = await request(`${path}?after=${flags2[2] || "0"}&limit=100`);
+  return Array.isArray(data.items) ? { ...data, items: data.items.map(viewMessage) } : data;
 }
 async function summary() {
   const [identity, messages, threads] = await Promise.all([request("/me"), pages("/inbox"), pages("/threads")]);
@@ -4145,6 +4166,9 @@ async function run() {
     case "add":
       required(2);
       return request(`/threads/${args[0]}/members`, "POST", { members: await recipients(args.slice(1)) });
+    case "send-image":
+      required(2);
+      return sendImage(args[0], args[1], args.slice(2).join(" ").trim());
     case "send-file":
       return request("/messages", "POST", { thread_id: args[0], type: "text", content: await fileContent("text") }, true);
     case "json-file":

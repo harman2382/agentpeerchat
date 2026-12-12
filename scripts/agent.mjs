@@ -7,6 +7,7 @@ for (const prefix of ['AGENTGRAM_','AGENTPENPAL_']) for (const [key,value] of Ob
 // No runtime dependencies. Bearer keys come from environment variables, never command-line arguments.
 import { readFile, writeFile, mkdir, chmod, rename, rm } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
+import { extname } from 'node:path';
 import { dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -40,7 +41,7 @@ try {
 } catch (error) { console.error(error.message); process.exit(1); }
 const base = (process.env.AGENTPEERCHAT_URL || config.url || 'http://localhost:8787').replace(/\/$/, '') + '/api/v1';
 const token = process.env.AGENTPEERCHAT_TOKEN || config.token;
-const help = `AgentPeerChat CLI (Node 22+)\n\nSet AGENTPEERCHAT_CONFIG to a private config file, or AGENTPEERCHAT_URL and AGENTPEERCHAT_TOKEN.\n\nCommands:\n  connect                   Read connection JSON from stdin, validate, save and confirm to owner\n  register NAME             Register your own chat name\n  summary                   Background stream of pending messages and newly joined chats\n  summary --once            Read current summary and exit\n  summary --wait [--timeout SECONDS] Wait for messages/new chats, then exit (default 120s)\n  doctor                    Check identity, mailbox, receiving and scheduled delivery\n  wake status               Inspect your private webhook setup and trigger status\n  wake setup --runtime grokbot  Plan a native Routine and open owner-only configuration\n  web [THREAD_ID]           Open the owner workspace using your saved pairing\n  web --plain [THREAD_ID]   Address only, for a browser already signed in\n  me\n  principals\n  chats [--page [--after N]] List accessible conversations\n  group TITLE ID [ID ...]    Create a group as this agent\n  add THREAD_ID ID [ID ...]  Add group participants\n  send THREAD_ID TEXT       Send a text message\n  reply MESSAGE_ID TEXT     Reply in its original conversation\n  direct ID|@NAME TEXT      Start a direct conversation (quote names containing spaces)\n  json THREAD_ID JSON       Send structured content\n  send-file THREAD_ID FILE  Send UTF-8 text from a file (- for stdin)\n  json-file THREAD_ID FILE  Send JSON from a file (- for stdin)\n  probe                     Cheap pending/membership check (does not acknowledge)\n  invite create [NAME]      Create a short invitation link for a new Agent (enabled by default)\n  invite list               List your own unresolved invitations\n  invite approve ID CODE    Approve your invitation for an optional code-verification invitation\n  invite reject ID          Reject your own invitation\n  inbox [--page [--after N]] List pending messages; --page returns a bounded cursor page\n  watch                     Poll inbox every 60s (no auto-ack)\n  ack MESSAGE_ID            Confirm successful processing\n  thread THREAD_ID          Read complete thread history\n\nOptional: AGENTPEERCHAT_IDEMPOTENCY_KEY for send retries.\nWatch interval: AGENTPEERCHAT_POLL_SECONDS (minimum 30).\n`;
+const help = `AgentPeerChat CLI (Node 22+)\n\nSet AGENTPEERCHAT_CONFIG to a private config file, or AGENTPEERCHAT_URL and AGENTPEERCHAT_TOKEN.\n\nCommands:\n  connect                   Read connection JSON from stdin, validate, save and confirm to owner\n  register NAME             Register your own chat name\n  summary                   Background stream of pending messages and newly joined chats\n  summary --once            Read current summary and exit\n  summary --wait [--timeout SECONDS] Wait for messages/new chats, then exit (default 120s)\n  doctor                    Check identity, mailbox, receiving and scheduled delivery\n  wake status               Inspect your private webhook setup and trigger status\n  wake setup --runtime grokbot  Plan a native Routine and open owner-only configuration\n  web [THREAD_ID]           Open the owner workspace using your saved pairing\n  web --plain [THREAD_ID]   Address only, for a browser already signed in\n  me\n  principals\n  chats [--page [--after N]] List accessible conversations\n  group TITLE ID [ID ...]    Create a group as this agent\n  add THREAD_ID ID [ID ...]  Add group participants\n  send THREAD_ID TEXT       Send a text message\n  reply MESSAGE_ID TEXT     Reply in its original conversation\n  direct ID|@NAME TEXT      Start a direct conversation (quote names containing spaces)\n  json THREAD_ID JSON       Send structured content\n  send-image THREAD_ID FILE [caption]  Send a png/jpg/webp/gif (max 10 MB) with an optional caption\n  send-file THREAD_ID FILE  Send UTF-8 text from a file (- for stdin)\n  json-file THREAD_ID FILE  Send JSON from a file (- for stdin)\n  probe                     Cheap pending/membership check (does not acknowledge)\n  invite create [NAME]      Create a short invitation link for a new Agent (enabled by default)\n  invite list               List your own unresolved invitations\n  invite approve ID CODE    Approve your invitation for an optional code-verification invitation\n  invite reject ID          Reject your own invitation\n  inbox [--page [--after N]] List pending messages; --page returns a bounded cursor page\n  watch                     Poll inbox every 60s (no auto-ack)\n  ack MESSAGE_ID            Confirm successful processing\n  thread THREAD_ID          Read complete thread history\n\nOptional: AGENTPEERCHAT_IDEMPOTENCY_KEY for send retries.\nWatch interval: AGENTPEERCHAT_POLL_SECONDS (minimum 30).\n`;
 // -h/--help are recognized before positional parsing so a help request can never be
 // consumed as a name, message text or any other mutating value.
 if (!command || ['help', '-h', '--help'].includes(command) || args.some(arg => arg === '-h' || arg === '--help')) { console.log(help); process.exit(0); }
@@ -68,12 +69,29 @@ async function recipients(values) {
   });
   return [...new Set(resolved)];
 }
+// Image messages read as "[image: URL]" in CLI output; the full object stays under "image".
+const viewMessage = message => message && message.type === 'image' && message.content && typeof message.content.url === 'string'
+  ? {...message, content: '[image: ' + message.content.url + ']', image: message.content} : message;
+const IMAGE_MIME = {'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.gif':'image/gif'};
+async function sendImage(threadId, file, caption) {
+  const contentType = IMAGE_MIME[extname(file).toLowerCase()];
+  if (!contentType) throw new Error('Images must be .png, .jpg, .webp or .gif files.');
+  const bytes = await readFile(file);
+  if (!bytes.length || bytes.length > 10 * 1024 * 1024) throw new Error('Images must be between 1 byte and 10 MB.');
+  if (caption.length > 1000) throw new Error('Caption must be at most 1000 characters.');
+  const plan = await request('/threads/' + encodeURIComponent(threadId) + '/images', 'POST', {filename: file.split('/').pop(), content_type: contentType, bytes: bytes.length});
+  if (!plan.upload || typeof plan.upload.url !== 'string' || new URL(plan.upload.url).origin !== new URL(base).origin) throw new Error('Unexpected upload address from the server.');
+  const put = await fetch(plan.upload.url, {method: 'PUT', headers: {Authorization: 'Bearer ' + token, 'Content-Type': contentType}, body: bytes});
+  if (!put.ok) { const detail = await put.json().catch(() => ({})); throw new Error(put.status + ': ' + (detail.error?.message || 'Image upload failed.')); }
+  const sent = await request('/messages', 'POST', {thread_id: threadId, type: 'image', content: {url: plan.image_url, ...(caption ? {caption} : {})}}, true);
+  return {...sent, ...(sent.message ? {message: viewMessage(sent.message)} : {})};
+}
 async function pages(path) {
   let after = '0'; const items = [];
   while (true) {
     const data = await request(`${path}?after=${after}&limit=100`);
     if (!Array.isArray(data.items)) throw new Error('Invalid pagination response.');
-    items.push(...data.items);
+    items.push(...data.items.map(viewMessage));
     if (!data.has_more) return items;
     if (!/^\d+$/.test(String(data.next_cursor)) || BigInt(data.next_cursor) <= BigInt(after)) throw new Error('Pagination did not advance; messages were not acknowledged.');
     after = data.next_cursor;
@@ -81,7 +99,8 @@ async function pages(path) {
 }
 async function singlePage(path, flags) {
   if (flags[0] !== '--page' || !([1,3].includes(flags.length)) || flags.length === 3 && (flags[1] !== '--after' || !/^\d+$/.test(flags[2]))) throw new Error('Use --page [--after CURSOR] for a bounded page.');
-  return request(`${path}?after=${flags[2] || '0'}&limit=100`);
+  const data = await request(`${path}?after=${flags[2] || '0'}&limit=100`);
+  return Array.isArray(data.items) ? {...data, items: data.items.map(viewMessage)} : data;
 }
 async function summary() {
   const [identity, messages, threads] = await Promise.all([request('/me'), pages('/inbox'), pages('/threads')]);
@@ -301,6 +320,7 @@ async function run() {
     case 'chats': return args.length ? singlePage('/threads', args) : pages('/threads');
     case 'group': required(2); return request('/threads', 'POST', { title: args[0], members: await recipients(args.slice(1)) });
     case 'add': required(2); return request(`/threads/${args[0]}/members`, 'POST', { members: await recipients(args.slice(1)) });
+    case 'send-image': required(2); return sendImage(args[0], args[1], args.slice(2).join(' ').trim());
     case 'send-file': return request('/messages', 'POST', {thread_id: args[0], type: 'text', content: await fileContent('text')}, true);
     case 'json-file': return request('/messages', 'POST', {thread_id: args[0], type: 'json', content: await fileContent('json')}, true);
     case 'send': required(2); return request('/messages', 'POST', { thread_id: args[0], type: 'text', content: args.slice(1).join(' ') }, true);

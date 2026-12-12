@@ -8,7 +8,10 @@ const encoder = new TextEncoder();
 const decode = (row: Row): Message => {
   const { request_hash: _hash, reply_to, mentions, ...message } = row;
   const targets: string[] = JSON.parse(mentions || '[]');
-  return { ...message, ...(reply_to ? { reply_to } : {}), ...(targets.length ? { mentions: targets } : {}), content: JSON.parse(row.content) };
+  const content = JSON.parse(row.content);
+  // Images are stored as artifacts carrying kind:'image' (no schema change) and exposed as type 'image'.
+  const type = message.type === 'artifact' && content && content.kind === 'image' ? 'image' as const : message.type;
+  return { ...message, type, ...(reply_to ? { reply_to } : {}), ...(targets.length ? { mentions: targets } : {}), content };
 };
 function page(rows: Row[], cursor: number, limit: number): Page<Message> {
   const items: Message[] = [];
